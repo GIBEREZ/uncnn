@@ -9,6 +9,3 @@
 /Binaries/**
 !/Binaries/Win64/
 !/Binaries/Win64/ncnn.dll
-
-# 模型权重、网络定义及配套数据由使用者在本地提供。
-/Source/Business/**/Models/

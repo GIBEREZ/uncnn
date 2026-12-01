@@ -14,11 +14,9 @@ git submodule update --init --recursive
 
 ## 模型业务
 
-Piper VITS 和 Audio2Face-3D 默认关闭。要启用某个模型，先将所需文件放到对应的 `Models/` 目录，再在 UE5 的项目设置中勾选该模型，保存配置并重新构建。
+Piper VITS 和 Audio2Face-3D 的模型资源随仓库提供，两个业务模块默认不参与构建。在 UE5 的项目设置中勾选所需模型，保存配置并重新构建，即可将对应的业务模块和模型资源纳入项目。
 
 | 业务 | 本地资源目录 | 所需文件 |
 |---|---|---|
 | Piper VITS | `Source/Business/UncnnPiperVits/Models/` | `zh_enc_p`、`zh_dp`、`zh_flow`、`zh_dec` 对应的 `.ncnn.param` 和 `.ncnn.bin`，以及 `en-word_id.bin` 和 `zh-word_id.bin` |
 | Audio2Face-3D | `Source/Business/UncnnAudio2Face3D/Models/` | `audio2face3d.ncnn.param`、`audio2face3d.ncnn.bin` 和 `Audio2Face3DPostProcess.bin` |
-
-模型目录由 Git 忽略，业务模块源码随仓库提供。
