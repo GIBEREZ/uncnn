@@ -4,8 +4,16 @@
 #include "Misc/MessageDialog.h"
 #include "Modules/ModuleManager.h"
 #include "Interfaces/IPluginManager.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/Paths.h"
 #include "HAL/PlatformProcess.h"
+
+#if PLATFORM_WINDOWS && WITH_UNCNN_AUDIO2FACE3D
+#include "UncnnAudio2Face3D.h"
+THIRD_PARTY_INCLUDES_START
+#include "ncnn/gpu.h"
+THIRD_PARTY_INCLUDES_END
+#endif
 
 #define LOCTEXT_NAMESPACE "FUncnnRuntimeModule"
 
@@ -30,6 +38,21 @@ void FUncnnRuntimeModule::StartupModule()
     {
         UE_LOG(LogTemp, Error, TEXT("uncnn 无法加载 %s"), *LibraryPath);
     }
+#if PLATFORM_WINDOWS && WITH_UNCNN_AUDIO2FACE3D && NCNN_VULKAN
+    else
+    {
+        EnginePreExitHandle = FCoreDelegates::OnEnginePreExit.AddRaw(this, &FUncnnRuntimeModule::ReleaseNcnnVulkan);
+    }
+#endif
+}
+
+void FUncnnRuntimeModule::ReleaseNcnnVulkan()
+{
+#if PLATFORM_WINDOWS && WITH_UNCNN_AUDIO2FACE3D && NCNN_VULKAN
+    // 先释放网络和 GPU 缓冲区，再关闭共享 Vulkan 实例，避免在 ncnn DLL 卸载时等待驱动。
+    FUncnnAudio2Face3D::Shutdown();
+    ncnn::destroy_gpu_instance();
+#endif
 }
 
 void FUncnnRuntimeModule::ShutdownModule()
@@ -40,6 +63,12 @@ void FUncnnRuntimeModule::ShutdownModule()
 	{
 		return;
 	}
+    if (EnginePreExitHandle.IsValid())
+    {
+        FCoreDelegates::OnEnginePreExit.Remove(EnginePreExitHandle);
+        EnginePreExitHandle.Reset();
+        ReleaseNcnnVulkan();
+    }
 	FPlatformProcess::FreeDllHandle(ncnnLibraryHandle);
 	ncnnLibraryHandle = nullptr;
 }

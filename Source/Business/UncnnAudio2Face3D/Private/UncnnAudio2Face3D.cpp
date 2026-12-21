@@ -1,13 +1,17 @@
 #include "UncnnAudio2Face3D.h"
 
+#include "Containers/StaticArray.h"
 #include "HAL/CriticalSection.h"
-#include "HAL/FileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 
 #include "net.h"
+
+#if NCNN_VULKAN
+#include "gpu.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogUncnnAudio2Face3D, Log, All);
 
@@ -26,37 +30,35 @@ namespace
     const TCHAR* NcnnModelFileName = TEXT("audio2face3d.ncnn.bin");
     const TCHAR* PostProcessFileName = TEXT("Audio2Face3DPostProcess.bin");
 
+    using FAudio2Face = FUncnnAudio2Face3D;
+    static_assert(FeatureWindowSamples + (FeatureFrameCount - 1) * FeatureHopSamples == FAudio2Face::WindowSamples);
+
     struct FRuntimeState
     {
         ncnn::Net Network;
-        TArray<int32> ActivePoses;   // 标记参与求解的 ARKit 通道。
-        TArray<int32> SymmetryPoses; // 从二进制资源读取的对称索引，当前求解流程未使用。
-        TArray<float> Gram;          // 52 × 52 的线性系统系数矩阵。
-        TArray<float> RHSBasis;      // 52 × 140 的矩阵，用皮肤系数构造方程右侧。
-        FCriticalSection InferenceMutex;
+        TArray<int32> ActiveIndices;
+        TArray<double> GramFactors;
+        TArray<int32> PivotRows;
+        TArray<float> RHSBasis;
     };
 
-    // 加载和释放状态时使用此锁，网络提取另用实例内的 InferenceMutex。
+    struct FWindowInputs
+    {
+        ncnn::Mat Audio{FAudio2Face::WindowSamples, 1};
+        ncnn::Mat Emotion{26, 1};
+        ncnn::Mat Features{FeatureCount, FeatureFrameCount, 1};
+    };
+
+    // 加载、推理和释放共享同一把锁，退出时等待正在进行的单帧推理完成。
     FCriticalSection RuntimeMutex;
     TUniquePtr<FRuntimeState> RuntimeState;
 
-    uint32 ReadUInt32(const uint8*& Cursor, const uint8* End, bool& bValid)
+    uint32 ReadUInt32(const uint8*& Cursor)
     {
-        if (bValid == false || Cursor + sizeof(uint32) > End)
-        {
-            bValid = false;
-            return 0;
-        }
-
         uint32 Value = 0;
         FMemory::Memcpy(&Value, Cursor, sizeof(Value));
         Cursor += sizeof(Value);
         return Value;
-    }
-
-    void AppendEmotionValue(TArray<float>& Values, float Value)
-    {
-        Values.Add(FMath::Clamp(Value, 0.0f, 1.0f));
     }
 
     TArray<FName> CreateArkitNames()
@@ -94,35 +96,39 @@ namespace
         return Names;
     }
 
-    // 在 CPU 上复现原始 ONNX 的音频特征分支，生成 25 帧、每帧 32 个自相关特征。
+    // 复现原始 ONNX 的 25 × 32 音频特征。相同的 Hann 窗只计算一次。
     void BuildFeatureTensor(const float* AudioSamples, ncnn::Mat& OutFeatures)
     {
-        OutFeatures.create(FeatureCount, FeatureFrameCount, 1);
+        static const TStaticArray<float, FeatureWindowSamples> HannWindow = []
+        {
+            TStaticArray<float, FeatureWindowSamples> Values;
+            for (int32 Index = 0; Index < FeatureWindowSamples; ++Index)
+            {
+                Values[Index] = 0.5f - 0.5f * FMath::Cos(
+                    2.0f * PI * static_cast<float>(Index) / static_cast<float>(FeatureWindowSamples - 1));
+            }
+            return Values;
+        }();
 
-        TArray<float> Window;
-        Window.SetNumUninitialized(FeatureWindowSamples);
-
+        float Window[FeatureWindowSamples];
+        ncnn::Mat FeaturePlane = OutFeatures.channel(0);
         for (int32 FrameIndex = 0; FrameIndex < FeatureFrameCount; ++FrameIndex)
         {
-            const int32 WindowOffset = FrameIndex * FeatureHopSamples;
-
-            // 对每个 640 采样点的子窗口先缩放并去均值。
+            const float* AudioFrame = AudioSamples + FrameIndex * FeatureHopSamples;
             float Mean = 0.0f;
             for (int32 Index = 0; Index < FeatureWindowSamples; ++Index)
             {
-                Mean += AudioSamples[WindowOffset + Index] * AudioFeatureScale;
+                Mean += AudioFrame[Index] * AudioFeatureScale;
             }
             Mean /= static_cast<float>(FeatureWindowSamples);
 
             for (int32 Index = 0; Index < FeatureWindowSamples; ++Index)
             {
-                const float Hann = 0.5f - 0.5f * FMath::Cos(2.0f * PI * static_cast<float>(Index) /
-                                                            static_cast<float>(FeatureWindowSamples - 1));
-                Window[Index] = (AudioSamples[WindowOffset + Index] * AudioFeatureScale - Mean) * Hann;
+                Window[Index] = (AudioFrame[Index] * AudioFeatureScale - Mean) * HannWindow[Index];
             }
 
-            // 对加窗后的音频计算滞后 0 到 31 的自相关。
-            float* FeatureRow = OutFeatures.channel(0).row(FrameIndex);
+            // 保留原实现的逐滞后累加顺序，避免改变模型输入的浮点舍入。
+            float* FeatureRow = FeaturePlane.row(FrameIndex);
             for (int32 Lag = 0; Lag < FeatureCount; ++Lag)
             {
                 float Correlation = 0.0f;
@@ -136,229 +142,236 @@ namespace
         }
     }
 
-    void BuildEmotionTensor(const FUncnnAudio2Face3DEmotion& Emotion, ncnn::Mat& OutEmotion)
+    bool PrepareInputs(const FUncnnAudio2Face3DEmotion& Emotion, FWindowInputs& Inputs)
     {
-        TArray<float> Values;
-        Values.Reserve(26);
-
-        // 前 16 个通道来自训练集的隐式情绪数据库。当前业务接口使用中性值，
-        // 最后 10 个通道由调用方显式控制。
-        for (int32 Index = 0; Index < 16; ++Index)
+        if (Inputs.Audio.empty() || Inputs.Emotion.empty() || Inputs.Features.empty())
         {
-            Values.Add(0.0f);
+            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("无法分配 Audio2Face-3D 输入张量。"));
+            return false;
         }
 
-        AppendEmotionValue(Values, Emotion.Amazement);
-        AppendEmotionValue(Values, Emotion.Anger);
-        AppendEmotionValue(Values, Emotion.Cheekiness);
-        AppendEmotionValue(Values, Emotion.Disgust);
-        AppendEmotionValue(Values, Emotion.Fear);
-        AppendEmotionValue(Values, Emotion.Grief);
-        AppendEmotionValue(Values, Emotion.Joy);
-        AppendEmotionValue(Values, Emotion.OutOfBreath);
-        AppendEmotionValue(Values, Emotion.Pain);
-        AppendEmotionValue(Values, Emotion.Sadness);
-
-        OutEmotion.create(26, 1);
-        float* Dest = OutEmotion;
-        FMemory::Memcpy(Dest, Values.GetData(), Values.Num() * sizeof(float));
+        // 跳过训练集的 16 个隐式情绪通道，按模型顺序填写 10 个显式情绪值。
+        constexpr int32 ImplicitChannelCount = 16;
+        const float Values[] = {Emotion.Amazement, Emotion.Anger, Emotion.Cheekiness, Emotion.Disgust,
+                                Emotion.Fear, Emotion.Grief, Emotion.Joy, Emotion.OutOfBreath,
+                                Emotion.Pain, Emotion.Sadness};
+        float* Dest = Inputs.Emotion;
+        FMemory::Memzero(Dest, ImplicitChannelCount * sizeof(float));
+        for (int32 Index = 0; Index < UE_ARRAY_COUNT(Values); ++Index)
+        {
+            if (!FMath::IsFinite(Values[Index]))
+            {
+                UE_LOG(LogUncnnAudio2Face3D, Warning, TEXT("Audio2Face-3D 情绪参数包含无效数值。"));
+                return false;
+            }
+            Dest[ImplicitChannelCount + Index] = FMath::Clamp(Values[Index], 0.0f, 1.0f);
+        }
+        return true;
     }
 
-    // 用带部分选主元的高斯消元求解表情权重。矩阵退化时返回失败。
-    bool SolveLinearSystem(TArray<double> Matrix, TArray<double> RightHandSide, int32 Dimension,
-                           TArray<double>& OutSolution)
+    bool FactorArkitMatrix(FRuntimeState& State)
     {
-        OutSolution.SetNumZeroed(Dimension);
+        const int32 Dimension = State.ActiveIndices.Num();
+        State.PivotRows.SetNumUninitialized(Dimension);
 
+        // 系数矩阵对每帧都相同。保留选主元顺序和消元系数，逐帧只更新右侧向量。
         for (int32 Column = 0; Column < Dimension; ++Column)
         {
             int32 PivotRow = Column;
-            double PivotMagnitude = FMath::Abs(Matrix[Column * Dimension + Column]);
-
+            double PivotMagnitude = FMath::Abs(State.GramFactors[Column * Dimension + Column]);
             for (int32 Row = Column + 1; Row < Dimension; ++Row)
             {
-                const double Candidate = FMath::Abs(Matrix[Row * Dimension + Column]);
+                const double Candidate = FMath::Abs(State.GramFactors[Row * Dimension + Column]);
                 if (Candidate > PivotMagnitude)
                 {
                     PivotMagnitude = Candidate;
                     PivotRow = Row;
                 }
             }
-
-            if (PivotMagnitude < 1.0e-7)
+            if (!FMath::IsFinite(PivotMagnitude) || PivotMagnitude < 1.0e-7)
             {
                 return false;
             }
 
+            State.PivotRows[Column] = PivotRow;
+            double* UpperRow = State.GramFactors.GetData() + Column * Dimension;
             if (PivotRow != Column)
             {
+                double* SwapRow = State.GramFactors.GetData() + PivotRow * Dimension;
                 for (int32 Index = Column; Index < Dimension; ++Index)
                 {
-                    Swap(Matrix[Column * Dimension + Index], Matrix[PivotRow * Dimension + Index]);
+                    Swap(UpperRow[Index], SwapRow[Index]);
                 }
-                Swap(RightHandSide[Column], RightHandSide[PivotRow]);
             }
 
-            const double Pivot = Matrix[Column * Dimension + Column];
             for (int32 Row = Column + 1; Row < Dimension; ++Row)
             {
-                const double Factor = Matrix[Row * Dimension + Column] / Pivot;
-                Matrix[Row * Dimension + Column] = 0.0;
-
+                double* LowerRow = State.GramFactors.GetData() + Row * Dimension;
+                const double Factor = LowerRow[Column] / UpperRow[Column];
+                LowerRow[Column] = Factor;
                 for (int32 Index = Column + 1; Index < Dimension; ++Index)
                 {
-                    Matrix[Row * Dimension + Index] -= Factor * Matrix[Column * Dimension + Index];
+                    LowerRow[Index] -= Factor * UpperRow[Index];
                 }
-                RightHandSide[Row] -= Factor * RightHandSide[Column];
+            }
+        }
+        return true;
+    }
+
+    bool SolveArkitWeights(const FRuntimeState& State, const float* SkinCoefficients, TArray<float>& OutWeights)
+    {
+        const int32 Dimension = State.ActiveIndices.Num();
+        double Solution[FAudio2Face::ArkitWeightCount];
+
+        for (int32 Row = 0; Row < Dimension; ++Row)
+        {
+            const float* Basis = State.RHSBasis.GetData() + Row * FAudio2Face::SkinCoefficientCount;
+            double Sum = 0.0;
+            for (int32 Coefficient = 0; Coefficient < FAudio2Face::SkinCoefficientCount; ++Coefficient)
+            {
+                Sum += static_cast<double>(Basis[Coefficient]) * SkinCoefficients[Coefficient];
+            }
+            Solution[Row] = Sum;
+        }
+
+        for (int32 Column = 0; Column < Dimension; ++Column)
+        {
+            const int32 PivotRow = State.PivotRows[Column];
+            if (PivotRow != Column)
+            {
+                Swap(Solution[Column], Solution[PivotRow]);
+            }
+            for (int32 Row = Column + 1; Row < Dimension; ++Row)
+            {
+                Solution[Row] -= State.GramFactors[Row * Dimension + Column] * Solution[Column];
             }
         }
 
         for (int32 Row = Dimension - 1; Row >= 0; --Row)
         {
-            double Value = RightHandSide[Row];
+            const double* UpperRow = State.GramFactors.GetData() + Row * Dimension;
+            double Value = Solution[Row];
             for (int32 Column = Row + 1; Column < Dimension; ++Column)
             {
-                Value -= Matrix[Row * Dimension + Column] * OutSolution[Column];
+                Value -= UpperRow[Column] * Solution[Column];
             }
-
-            const double Diagonal = Matrix[Row * Dimension + Row];
-            if (FMath::Abs(Diagonal) < 1.0e-7)
+            Solution[Row] = Value / UpperRow[Row];
+            if (!FMath::IsFinite(Solution[Row]))
             {
                 return false;
             }
-            OutSolution[Row] = Value / Diagonal;
         }
 
-        return true;
-    }
-
-    void SolveArkitWeights(const FRuntimeState& State, const TArray<float>& RawCoefficients,
-                           TArray<float>& OutWeights)
-    {
-        OutWeights.Init(0.0f, FUncnnAudio2Face3D::ArkitWeightCount);
-
-        // 只将启用通道放入方程，其他通道保持初始零值。
-        TArray<int32> ActiveIndices;
-        ActiveIndices.Reserve(State.ActivePoses.Num());
-        for (int32 Index = 0; Index < State.ActivePoses.Num(); ++Index)
-        {
-            if (State.ActivePoses[Index] != 0)
-            {
-                ActiveIndices.Add(Index);
-            }
-        }
-
-        const int32 Dimension = ActiveIndices.Num();
-        if (Dimension == 0)
-        {
-            return;
-        }
-
-        // 从资源中取启用通道对应的子矩阵，再用 140 维皮肤系数构造右侧向量。
-        TArray<double> Matrix;
-        TArray<double> RightHandSide;
-        Matrix.SetNumUninitialized(Dimension * Dimension);
-        RightHandSide.Init(0.0, Dimension);
-
+        OutWeights.Init(0.0f, FAudio2Face::ArkitWeightCount);
         for (int32 Row = 0; Row < Dimension; ++Row)
         {
-            const int32 PoseRow = ActiveIndices[Row];
-            const float* BasisRow =
-                State.RHSBasis.GetData() + PoseRow * FUncnnAudio2Face3D::SkinCoefficientCount;
-
-            double RHS = 0.0;
-            for (int32 Coefficient = 0; Coefficient < FUncnnAudio2Face3D::SkinCoefficientCount; ++Coefficient)
-            {
-                RHS += static_cast<double>(BasisRow[Coefficient]) * RawCoefficients[Coefficient];
-            }
-            RightHandSide[Row] = RHS;
-
-            for (int32 Column = 0; Column < Dimension; ++Column)
-            {
-                const int32 PoseColumn = ActiveIndices[Column];
-                Matrix[Row * Dimension + Column] =
-                    State.Gram[PoseRow * FUncnnAudio2Face3D::ArkitWeightCount + PoseColumn];
-            }
+            OutWeights[State.ActiveIndices[Row]] = FMath::Clamp(static_cast<float>(Solution[Row]), 0.0f, 1.0f);
         }
-
-        TArray<double> Solution;
-        if (SolveLinearSystem(MoveTemp(Matrix), MoveTemp(RightHandSide), Dimension, Solution) == false)
-        {
-            UE_LOG(LogUncnnAudio2Face3D, Warning, TEXT("Audio2Face-3D 面部线性求解失败。"));
-            return;
-        }
-
-        for (int32 Index = 0; Index < Dimension; ++Index)
-        {
-            const int32 PoseIndex = ActiveIndices[Index];
-            OutWeights[PoseIndex] = FMath::Clamp(static_cast<float>(Solution[Index]), 0.0f, 1.0f);
-        }
+        return true;
     }
 
     bool LoadPostProcessData(const FString& FilePath, FRuntimeState& State)
     {
         TArray<uint8> FileData;
-        if (FFileHelper::LoadFileToArray(FileData, *FilePath) == false)
+        if (!FFileHelper::LoadFileToArray(FileData, *FilePath))
         {
             UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("无法读取 Audio2Face-3D 后处理数据：%s"), *FilePath);
             return false;
         }
 
-        const uint8* Cursor = FileData.GetData();
-        const uint8* End = Cursor + FileData.Num();
-        bool bValid = FileData.Num() >= 8 && FMemory::Memcmp(Cursor, "A2F3D001", 8) == 0;
-        Cursor += 8;
-
-        // 文件布局依次为签名、头部字段、名称表、两组通道索引及两个矩阵。
-        const uint32 Version = ReadUInt32(Cursor, End, bValid);
-        const uint32 PoseCount = ReadUInt32(Cursor, End, bValid);
-        const uint32 ShapeCount = ReadUInt32(Cursor, End, bValid);
-        const uint32 PoseNamesSize = ReadUInt32(Cursor, End, bValid);
-        const uint32 PoseNamesCount = ReadUInt32(Cursor, End, bValid);
-
-        if (bValid == false || Version != 1 || PoseCount != FUncnnAudio2Face3D::ArkitWeightCount ||
-            ShapeCount != FUncnnAudio2Face3D::SkinCoefficientCount ||
-            PoseNamesCount != FUncnnAudio2Face3D::ArkitWeightCount || Cursor + PoseNamesSize > End)
+        constexpr int32 SignatureSize = 8;
+        constexpr int32 HeaderSize = SignatureSize + 5 * sizeof(uint32);
+        constexpr int32 PoseCount = FAudio2Face::ArkitWeightCount;
+        constexpr int32 ShapeCount = FAudio2Face::SkinCoefficientCount;
+        constexpr int32 PoseBytes = PoseCount * sizeof(int32);
+        constexpr int32 GramBytes = PoseCount * PoseCount * sizeof(float);
+        constexpr int32 BasisBytes = PoseCount * ShapeCount * sizeof(float);
+        if (FileData.Num() < HeaderSize || FMemory::Memcmp(FileData.GetData(), "A2F3D001", SignatureSize) != 0)
         {
-            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 后处理数据头无效。"));
+            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 后处理数据签名或文件头无效。"));
             return false;
         }
 
-        Cursor += PoseNamesSize;
+        const uint8* Cursor = FileData.GetData() + SignatureSize;
+        const uint32 Version = ReadUInt32(Cursor);
+        const uint32 FilePoseCount = ReadUInt32(Cursor);
+        const uint32 FileShapeCount = ReadUInt32(Cursor);
+        const uint32 PoseNamesSize = ReadUInt32(Cursor);
+        const uint32 PoseNamesCount = ReadUInt32(Cursor);
+        if (Version != 1 || FilePoseCount != PoseCount || FileShapeCount != ShapeCount || PoseNamesCount != PoseCount)
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 后处理数据版本或维度不匹配。"));
+            return false;
+        }
 
-        const int32 PoseBytes = FUncnnAudio2Face3D::ArkitWeightCount * sizeof(int32);
-        const int32 GramBytes =
-            FUncnnAudio2Face3D::ArkitWeightCount * FUncnnAudio2Face3D::ArkitWeightCount * sizeof(float);
-        const int32 RHSBytes =
-            FUncnnAudio2Face3D::ArkitWeightCount * FUncnnAudio2Face3D::SkinCoefficientCount * sizeof(float);
-
-        if (Cursor + PoseBytes * 2 + GramBytes + RHSBytes > End)
+        // 先用整数校验总长度，再移动游标，兼容已有的 v1 二进制模型资源。
+        const int64 RequiredBytes = static_cast<int64>(HeaderSize) + PoseNamesSize + 2 * PoseBytes + GramBytes + BasisBytes;
+        if (RequiredBytes > FileData.Num())
         {
             UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 后处理数据被截断。"));
             return false;
         }
 
-        State.ActivePoses.SetNumUninitialized(FUncnnAudio2Face3D::ArkitWeightCount);
-        State.SymmetryPoses.SetNumUninitialized(FUncnnAudio2Face3D::ArkitWeightCount);
-        State.Gram.SetNumUninitialized(FUncnnAudio2Face3D::ArkitWeightCount *
-                                       FUncnnAudio2Face3D::ArkitWeightCount);
-        State.RHSBasis.SetNumUninitialized(FUncnnAudio2Face3D::ArkitWeightCount *
-                                           FUncnnAudio2Face3D::SkinCoefficientCount);
+        Cursor += PoseNamesSize;
+        int32 ActivePoses[PoseCount];
+        FMemory::Memcpy(ActivePoses, Cursor, PoseBytes);
+        Cursor += 2 * PoseBytes; // 当前后处理只使用启用标记，跳过对称索引表。
+        const uint8* GramData = Cursor;
+        const uint8* BasisData = Cursor + GramBytes;
 
-        FMemory::Memcpy(State.ActivePoses.GetData(), Cursor, PoseBytes);
-        Cursor += PoseBytes;
-        FMemory::Memcpy(State.SymmetryPoses.GetData(), Cursor, PoseBytes);
-        Cursor += PoseBytes;
-        FMemory::Memcpy(State.Gram.GetData(), Cursor, GramBytes);
-        Cursor += GramBytes;
-        FMemory::Memcpy(State.RHSBasis.GetData(), Cursor, RHSBytes);
+        for (int32 Pose = 0; Pose < PoseCount; ++Pose)
+        {
+            if (ActivePoses[Pose] != 0)
+            {
+                State.ActiveIndices.Add(Pose);
+            }
+        }
 
+        const int32 Dimension = State.ActiveIndices.Num();
+        State.GramFactors.SetNumUninitialized(Dimension * Dimension);
+        State.RHSBasis.SetNumUninitialized(Dimension * ShapeCount);
+        for (int32 Row = 0; Row < Dimension; ++Row)
+        {
+            const int32 Pose = State.ActiveIndices[Row];
+            float* Basis = State.RHSBasis.GetData() + Row * ShapeCount;
+            FMemory::Memcpy(Basis, BasisData + Pose * ShapeCount * sizeof(float), ShapeCount * sizeof(float));
+            for (int32 Feature = 0; Feature < ShapeCount; ++Feature)
+            {
+                if (!FMath::IsFinite(Basis[Feature]))
+                {
+                    UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 后处理矩阵包含无效数值。"));
+                    return false;
+                }
+            }
+
+            for (int32 Column = 0; Column < Dimension; ++Column)
+            {
+                const int32 SourceIndex = Pose * PoseCount + State.ActiveIndices[Column];
+                float Value = 0.0f;
+                FMemory::Memcpy(&Value, GramData + SourceIndex * sizeof(float), sizeof(Value));
+                if (!FMath::IsFinite(Value))
+                {
+                    UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 后处理矩阵包含无效数值。"));
+                    return false;
+                }
+                State.GramFactors[Row * Dimension + Column] = Value;
+            }
+        }
+
+        if (!FactorArkitMatrix(State))
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 后处理矩阵无法求解。"));
+            return false;
+        }
         return true;
     }
 
-    bool EnsureLoaded()
+    bool EnsureLoadedLocked()
     {
-        FScopeLock Lock(&RuntimeMutex);
+        if (IsEngineExitRequested())
+        {
+            return false;
+        }
         if (RuntimeState.IsValid())
         {
             return true;
@@ -378,46 +391,140 @@ namespace
 
         // 网络和后处理数据全部加载成功后，再发布缓存状态。
         TUniquePtr<FRuntimeState> NewState = MakeUnique<FRuntimeState>();
-        NewState->Network.opt.num_threads =
-            FMath::Clamp(FPlatformMisc::NumberOfCoresIncludingHyperthreads(), 1, 8);
-        NewState->Network.opt.use_vulkan_compute = false;
-        NewState->Network.opt.use_fp16_packed = true;
-        NewState->Network.opt.use_fp16_storage = true;
-        NewState->Network.opt.use_fp16_arithmetic = true;
+        if (!LoadPostProcessData(PostProcessPath, *NewState))
+        {
+            return false;
+        }
+        ncnn::Net& Network = NewState->Network;
+        Network.opt.num_threads = FMath::Clamp(FPlatformMisc::NumberOfCoresIncludingHyperthreads(), 1, 8);
+
+        bool bTryVulkan = false;
+#if NCNN_VULKAN
+        if (ncnn::get_gpu_count() > 0)
+        {
+            const ncnn::VulkanDevice* Device = ncnn::get_gpu_device();
+            if (Device && Device->is_valid())
+            {
+                Network.set_vulkan_device(Device);
+                bTryVulkan = true;
+            }
+        }
+#endif
 
         FTCHARToUTF8 ParamPathUtf8(*ParamPath);
         FTCHARToUTF8 ModelPathUtf8(*ModelPath);
-        if (NewState->Network.load_param(ParamPathUtf8.Get()) != 0 ||
-            NewState->Network.load_model(ModelPathUtf8.Get()) != 0)
+        const auto LoadNetwork = [&](bool bUseVulkan)
+        {
+            // Vulkan 使用 FP32 的中间张量和计算，减少半精度造成的输出偏差。
+            Network.opt.use_vulkan_compute = bUseVulkan;
+            Network.opt.use_fp16_packed = !bUseVulkan;
+            Network.opt.use_fp16_storage = !bUseVulkan;
+            Network.opt.use_fp16_arithmetic = !bUseVulkan;
+            return Network.load_param(ParamPathUtf8.Get()) == 0 && Network.load_model(ModelPathUtf8.Get()) == 0;
+        };
+
+        bool bLoaded = LoadNetwork(bTryVulkan);
+        if (!bLoaded && bTryVulkan)
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Warning, TEXT("Vulkan 模型加载失败，尝试使用 CPU 重新加载。"));
+            Network.clear();
+            bLoaded = LoadNetwork(false);
+        }
+        if (!bLoaded)
         {
             UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("ncnn Audio2Face-3D 模型加载失败。"));
             return false;
         }
 
-        if (LoadPostProcessData(PostProcessPath, *NewState) == false)
+#if NCNN_VULKAN
+        if (Network.opt.use_vulkan_compute)
+        {
+            int32 VulkanLayerCount = 0;
+            for (const ncnn::Layer* Layer : Network.layers())
+            {
+                VulkanLayerCount += Layer->support_vulkan ? 1 : 0;
+            }
+            const FString DeviceName = UTF8_TO_TCHAR(Network.vulkan_device()->info.device_name());
+            UE_LOG(LogUncnnAudio2Face3D, Display,
+                   TEXT("Audio2Face-3D v2.3.1-Claire ncnn 模型已加载。后端：Vulkan FP32 (%s)，支持 Vulkan 的层：%d/%d。"),
+                   *DeviceName, VulkanLayerCount, static_cast<int32>(Network.layers().size()));
+        }
+        else
+#endif
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Display, TEXT("Audio2Face-3D v2.3.1-Claire ncnn 模型已加载。后端：CPU。"));
+        }
+        RuntimeState = MoveTemp(NewState);
+        return true;
+    }
+
+    bool EvaluateWindow(const float* AudioSamples, FWindowInputs& Inputs, double TimeSeconds,
+                        FUncnnAudio2Face3DFrame& OutFrame)
+    {
+        // 输入缓冲区属于本次调用，可以在加锁前准备。模型和求解矩阵则由运行时锁保护。
+        float* AudioDest = Inputs.Audio;
+        FMemory::Memcpy(AudioDest, AudioSamples, FAudio2Face::WindowSamples * sizeof(float));
+        BuildFeatureTensor(AudioSamples, Inputs.Features);
+
+        FScopeLock Lock(&RuntimeMutex);
+        if (!EnsureLoadedLocked())
         {
             return false;
         }
 
-        RuntimeState = MoveTemp(NewState);
-        UE_LOG(LogUncnnAudio2Face3D, Display, TEXT("Audio2Face-3D v2.3.1-Claire ncnn 模型已加载。"));
-        return true;
-    }
+        const FRuntimeState& State = *RuntimeState;
+        ncnn::Mat NetworkOutput;
+        ncnn::Extractor Extractor = State.Network.create_extractor();
+        if (Extractor.input("in0", Inputs.Audio) != 0 ||
+            Extractor.input("in1", Inputs.Emotion) != 0 ||
+            Extractor.input("in2", Inputs.Features) != 0 ||
+            Extractor.extract("out0", NetworkOutput) != 0)
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("ncnn Audio2Face-3D 单帧推理失败。"));
+            return false;
+        }
 
-    FUncnnAudio2Face3DEmotion ClampEmotion(const FUncnnAudio2Face3DEmotion& Emotion)
-    {
-        FUncnnAudio2Face3DEmotion Result = Emotion;
-        Result.Amazement = FMath::Clamp(Result.Amazement, 0.0f, 1.0f);
-        Result.Anger = FMath::Clamp(Result.Anger, 0.0f, 1.0f);
-        Result.Cheekiness = FMath::Clamp(Result.Cheekiness, 0.0f, 1.0f);
-        Result.Disgust = FMath::Clamp(Result.Disgust, 0.0f, 1.0f);
-        Result.Fear = FMath::Clamp(Result.Fear, 0.0f, 1.0f);
-        Result.Grief = FMath::Clamp(Result.Grief, 0.0f, 1.0f);
-        Result.Joy = FMath::Clamp(Result.Joy, 0.0f, 1.0f);
-        Result.OutOfBreath = FMath::Clamp(Result.OutOfBreath, 0.0f, 1.0f);
-        Result.Pain = FMath::Clamp(Result.Pain, 0.0f, 1.0f);
-        Result.Sadness = FMath::Clamp(Result.Sadness, 0.0f, 1.0f);
-        return Result;
+        constexpr int32 OutputCount = FAudio2Face::RawCoefficientCount;
+        if (NetworkOutput.empty() || NetworkOutput.c != 1 ||
+            NetworkOutput.w * NetworkOutput.h * NetworkOutput.d != OutputCount ||
+            NetworkOutput.elempack != 1 || NetworkOutput.elemsize != sizeof(float))
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 输出不是预期的 169 个连续 FP32 系数。"));
+            return false;
+        }
+
+        const float* OutputValues = NetworkOutput;
+        for (int32 Index = 0; Index < OutputCount; ++Index)
+        {
+            if (!FMath::IsFinite(OutputValues[Index]))
+            {
+                UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 模型输出包含无效数值。"));
+                return false;
+            }
+        }
+        if (!SolveArkitWeights(State, OutputValues, OutFrame.ArkitWeights))
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 面部权重求解失败。"));
+            return false;
+        }
+
+        constexpr int32 SkinCount = FAudio2Face::SkinCoefficientCount;
+        constexpr int32 TongueCount = FAudio2Face::TongueCoefficientCount;
+        constexpr int32 JawCount = FAudio2Face::JawParameterCount;
+        constexpr int32 EyeCount = FAudio2Face::EyeParameterCount;
+        static_assert(SkinCount + TongueCount + JawCount + EyeCount == OutputCount);
+        OutFrame.TimeSeconds = TimeSeconds;
+        OutFrame.RawCoefficients.Reset(OutputCount);
+        OutFrame.RawCoefficients.Append(OutputValues, OutputCount);
+        OutFrame.SkinCoefficients.Reset(SkinCount);
+        OutFrame.SkinCoefficients.Append(OutputValues, SkinCount);
+        OutFrame.TongueCoefficients.Reset(TongueCount);
+        OutFrame.TongueCoefficients.Append(OutputValues + SkinCount, TongueCount);
+        OutFrame.JawParameters.Reset(JawCount);
+        OutFrame.JawParameters.Append(OutputValues + SkinCount + TongueCount, JawCount);
+        OutFrame.EyeRotation.Reset(EyeCount);
+        OutFrame.EyeRotation.Append(OutputValues + SkinCount + TongueCount + JawCount, EyeCount);
+        return true;
     }
 }
 
@@ -429,7 +536,8 @@ const TArray<FName>& FUncnnAudio2Face3D::GetArkitBlendShapeNames()
 
 bool FUncnnAudio2Face3D::IsAvailable()
 {
-    return EnsureLoaded();
+    FScopeLock Lock(&RuntimeMutex);
+    return EnsureLoadedLocked();
 }
 
 bool FUncnnAudio2Face3D::EvaluateAudioWindow(const TArray<float>& AudioSamples,
@@ -441,7 +549,17 @@ bool FUncnnAudio2Face3D::EvaluateAudioWindow(const TArray<float>& AudioSamples,
         return false;
     }
 
-    return EvaluateWindowInternal(AudioSamples.GetData(), AudioSamples.Num(), Emotion, 0.0, OutFrame);
+    for (const float Sample : AudioSamples)
+    {
+        if (!FMath::IsFinite(Sample))
+        {
+            UE_LOG(LogUncnnAudio2Face3D, Warning, TEXT("Audio2Face-3D 音频窗口包含无效数值。"));
+            return false;
+        }
+    }
+
+    FWindowInputs Inputs;
+    return PrepareInputs(Emotion, Inputs) && EvaluateWindow(AudioSamples.GetData(), Inputs, 0.0, OutFrame);
 }
 
 bool FUncnnAudio2Face3D::SynthesizeFromPcm(const TArray<int16>& MonoSamples, int32 InputSampleRate,
@@ -454,8 +572,12 @@ bool FUncnnAudio2Face3D::SynthesizeFromPcm(const TArray<int16>& MonoSamples, int
     }
 
     // 将输入 PCM 归一化，并用线性插值统一到模型要求的 16 kHz。
-    const int32 ResampledCount = FMath::Max(
-        1, FMath::RoundToInt(static_cast<double>(MonoSamples.Num()) * SampleRate / InputSampleRate));
+    const double ExactResampledCount = static_cast<double>(MonoSamples.Num()) * SampleRate / InputSampleRate;
+    if (ExactResampledCount > MAX_int32)
+    {
+        return false;
+    }
+    const int32 ResampledCount = FMath::Max(1, FMath::RoundToInt(ExactResampledCount));
 
     TArray<float> Resampled;
     Resampled.SetNumUninitialized(ResampledCount);
@@ -474,43 +596,49 @@ bool FUncnnAudio2Face3D::SynthesizeFromPcm(const TArray<int16>& MonoSamples, int
     // 整段音频按每秒 30 个目标时刻生成动画帧，逐帧同步计算。
     const double DurationSeconds = static_cast<double>(ResampledCount) / SampleRate;
     const int32 FrameCount = FMath::Max(1, FMath::CeilToInt(DurationSeconds * OutputFramesPerSecond));
-    OutFrames.Reset(FrameCount);
+    FWindowInputs Inputs;
+    OutFrames.Reset();
+    if (!PrepareInputs(Emotion, Inputs))
+    {
+        return false;
+    }
+    OutFrames.Reserve(FrameCount);
 
-    TArray<float> Window;
-    Window.SetNumZeroed(WindowSamples);
-    TArray<float> PreviousWeights;
-
+    float Window[WindowSamples];
     for (int32 FrameIndex = 0; FrameIndex < FrameCount; ++FrameIndex)
     {
         const int32 CenterSample =
             FMath::RoundToInt(static_cast<double>(FrameIndex) * SampleRate / OutputFramesPerSecond);
-        // 以目标时刻为中心取 8320 个采样，越过音频边界的部分补零。
+        // 以目标时刻为中心取窗，只对横跨音频首尾的窗口补零。
         const int32 WindowStart = CenterSample - WindowSamples / 2;
-
-        for (int32 WindowIndex = 0; WindowIndex < WindowSamples; ++WindowIndex)
+        const int32 AudioStart = FMath::Max(WindowStart, 0);
+        const int32 AudioEnd = static_cast<int32>(
+            FMath::Min<int64>(static_cast<int64>(WindowStart) + WindowSamples, ResampledCount));
+        const int32 CopyCount = AudioEnd - AudioStart;
+        if (CopyCount < WindowSamples)
         {
-            const int32 SourceIndex = WindowStart + WindowIndex;
-            Window[WindowIndex] = Resampled.IsValidIndex(SourceIndex) ? Resampled[SourceIndex] : 0.0f;
+            FMemory::Memzero(Window, sizeof(Window));
         }
+        FMemory::Memcpy(Window + (AudioStart - WindowStart), Resampled.GetData() + AudioStart,
+                        CopyCount * sizeof(float));
 
         FUncnnAudio2Face3DFrame Frame;
-        if (EvaluateWindowInternal(Window.GetData(), Window.Num(), Emotion,
-                                   static_cast<double>(FrameIndex) / OutputFramesPerSecond, Frame) == false)
+        if (!EvaluateWindow(Window, Inputs, static_cast<double>(FrameIndex) / OutputFramesPerSecond, Frame))
         {
             OutFrames.Reset();
             return false;
         }
 
-        // 用上一帧的权重做平滑，降低表情曲线的帧间抖动。
-        if (PreviousWeights.Num() == ArkitWeightCount)
+        // 直接读取上一帧的权重，避免每帧另存一份平滑状态。
+        if (!OutFrames.IsEmpty())
         {
+            const TArray<float>& PreviousWeights = OutFrames.Last().ArkitWeights;
             for (int32 WeightIndex = 0; WeightIndex < ArkitWeightCount; ++WeightIndex)
             {
                 Frame.ArkitWeights[WeightIndex] =
                     FMath::Lerp(Frame.ArkitWeights[WeightIndex], PreviousWeights[WeightIndex], 0.3f);
             }
         }
-        PreviousWeights = Frame.ArkitWeights;
         OutFrames.Add(MoveTemp(Frame));
     }
 
@@ -521,6 +649,11 @@ bool FUncnnAudio2Face3D::SynthesizeFromPcm32(const TArray<int32>& MonoSamples, i
                                              const FUncnnAudio2Face3DEmotion& Emotion,
                                              TArray<FUncnnAudio2Face3DFrame>& OutFrames)
 {
+    if (InputSampleRate <= 0)
+    {
+        return false;
+    }
+
     TArray<int16> Converted;
     Converted.Reserve(MonoSamples.Num());
     for (int32 Sample : MonoSamples)
@@ -528,81 +661,6 @@ bool FUncnnAudio2Face3D::SynthesizeFromPcm32(const TArray<int32>& MonoSamples, i
         Converted.Add(static_cast<int16>(FMath::Clamp(Sample, -32768, 32767)));
     }
     return SynthesizeFromPcm(Converted, InputSampleRate, Emotion, OutFrames);
-}
-
-bool FUncnnAudio2Face3D::EvaluateWindowInternal(const float* AudioSamples, int32 AudioSampleCount,
-                                                const FUncnnAudio2Face3DEmotion& Emotion, double TimeSeconds,
-                                                FUncnnAudio2Face3DFrame& OutFrame)
-{
-    if (AudioSampleCount != WindowSamples || EnsureLoaded() == false)
-    {
-        return false;
-    }
-
-    FRuntimeState* State = RuntimeState.Get();
-    if (State == nullptr)
-    {
-        return false;
-    }
-
-    ncnn::Mat AudioInput(WindowSamples, 1);
-    float* AudioDest = AudioInput;
-    FMemory::Memcpy(AudioDest, AudioSamples, WindowSamples * sizeof(float));
-
-    ncnn::Mat EmotionInput;
-    BuildEmotionTensor(ClampEmotion(Emotion), EmotionInput);
-
-    ncnn::Mat FeatureInput;
-    BuildFeatureTensor(AudioSamples, FeatureInput);
-
-    ncnn::Mat NetworkOutput;
-    {
-        FScopeLock Lock(&State->InferenceMutex);
-        ncnn::Extractor Extractor = State->Network.create_extractor();
-        // 三个输入依次为原始音频、情绪向量和外部计算的自相关特征。
-        Extractor.input("in0", AudioInput);
-        Extractor.input("in1", EmotionInput);
-        Extractor.input("in2", FeatureInput);
-
-        if (Extractor.extract("out0", NetworkOutput) != 0)
-        {
-            return false;
-        }
-    }
-
-    const int32 OutputCount = NetworkOutput.w * NetworkOutput.h * NetworkOutput.d * NetworkOutput.c;
-    if (OutputCount != RawCoefficientCount)
-    {
-        UE_LOG(LogUncnnAudio2Face3D, Error, TEXT("Audio2Face-3D 输出维度异常：%d，预期 %d。"), OutputCount,
-               RawCoefficientCount);
-        return false;
-    }
-
-    const float* OutputValues = NetworkOutput;
-    OutFrame.TimeSeconds = TimeSeconds;
-    OutFrame.RawCoefficients.SetNumUninitialized(RawCoefficientCount);
-    FMemory::Memcpy(OutFrame.RawCoefficients.GetData(), OutputValues, RawCoefficientCount * sizeof(float));
-
-    // 按模型固定布局拆出皮肤、舌头、下颌和眼球参数。
-    OutFrame.SkinCoefficients.SetNumUninitialized(SkinCoefficientCount);
-    FMemory::Memcpy(OutFrame.SkinCoefficients.GetData(), OutputValues, SkinCoefficientCount * sizeof(float));
-
-    OutFrame.TongueCoefficients.SetNumUninitialized(TongueCoefficientCount);
-    FMemory::Memcpy(OutFrame.TongueCoefficients.GetData(), OutputValues + SkinCoefficientCount,
-                    TongueCoefficientCount * sizeof(float));
-
-    const int32 JawOffset = SkinCoefficientCount + TongueCoefficientCount;
-    OutFrame.JawParameters.SetNumUninitialized(JawParameterCount);
-    FMemory::Memcpy(OutFrame.JawParameters.GetData(), OutputValues + JawOffset,
-                    JawParameterCount * sizeof(float));
-
-    const int32 EyeOffset = JawOffset + JawParameterCount;
-    OutFrame.EyeRotation.SetNumUninitialized(EyeParameterCount);
-    FMemory::Memcpy(OutFrame.EyeRotation.GetData(), OutputValues + EyeOffset,
-                    EyeParameterCount * sizeof(float));
-
-    SolveArkitWeights(*State, OutFrame.SkinCoefficients, OutFrame.ArkitWeights);
-    return true;
 }
 
 void FUncnnAudio2Face3D::Shutdown()

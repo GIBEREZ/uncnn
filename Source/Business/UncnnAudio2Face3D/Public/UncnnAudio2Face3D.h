@@ -102,9 +102,4 @@ public:
 
     /** 释放 ncnn 网络。模块卸载时也会自动调用。 */
     static void Shutdown();
-
-private:
-    static bool EvaluateWindowInternal(const float* AudioSamples, int32 AudioSampleCount,
-                                       const FUncnnAudio2Face3DEmotion& Emotion, double TimeSeconds,
-                                       FUncnnAudio2Face3DFrame& OutFrame);
 };
