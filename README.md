@@ -7,14 +7,17 @@
 ![Unreal Engine 5.7](https://img.shields.io/badge/Unreal_Engine-5.7-313131.svg?style=for-the-badge&logo=unrealengine)
 ![Win64](https://img.shields.io/badge/platform-Win64-0078D4.svg?style=for-the-badge)
 [![ncnn](https://img.shields.io/badge/ncnn-CPU_%2B_Vulkan-4078C0.svg?style=for-the-badge)](https://github.com/Tencent/ncnn/releases)
-[![Related project – ncnn-cuda](https://img.shields.io/badge/related-ncnn--cuda-76B900.svg?style=for-the-badge&logo=nvidia&logoColor=white)](https://github.com/GIBEREZ/ncnn-cuda)
+[![CUDA via ncnn-cuda](https://img.shields.io/badge/CUDA-via_ncnn--cuda-76B900.svg?style=for-the-badge&logo=nvidia&logoColor=white)](https://github.com/GIBEREZ/ncnn-cuda)
 
 uncnn brings [ncnn](https://github.com/Tencent/ncnn) inference to Unreal Engine 5 on Windows x64.
+
+uncnn supports CPU and Vulkan with standard ncnn builds and CUDA through a custom [ncnn-cuda](https://github.com/GIBEREZ/ncnn-cuda) integration.
+
 Use **Piper VITS** to turn Chinese dialogue into speech and **NVIDIA Audio2Face-3D** to generate facial animation from audio. Both run locally.
 
 Each model has its own C++ API, build rules and assets. Enable either model, use both together, or call ncnn directly from your own module.
 
-**Related project** · [ncnn-cuda](https://github.com/GIBEREZ/ncnn-cuda) runs ncnn models on NVIDIA GPUs using CUDA. It uses the ncnn C++ API and the same `.param` and `.bin` files. uncnn currently supports CPU and Vulkan. Integrating CUDA into uncnn requires linking the CUDA dependencies and enabling the backend in the model code.
+To use CUDA, link the CUDA dependencies in your UE module and set `net.opt.use_cuda = true` before loading the model. The bundled Piper VITS and Audio2Face-3D modules do not enable CUDA.
 
 ---
 

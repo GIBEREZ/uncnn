@@ -7,13 +7,15 @@
 ![Unreal Engine 5.7](https://img.shields.io/badge/Unreal_Engine-5.7-313131.svg?style=for-the-badge&logo=unrealengine)
 ![Win64](https://img.shields.io/badge/platform-Win64-0078D4.svg?style=for-the-badge)
 [![ncnn](https://img.shields.io/badge/ncnn-CPU_%2B_Vulkan-4078C0.svg?style=for-the-badge)](https://github.com/Tencent/ncnn/releases)
-[![相关项目 ncnn-cuda](https://img.shields.io/badge/related-ncnn--cuda-76B900.svg?style=for-the-badge&logo=nvidia&logoColor=white)](https://github.com/GIBEREZ/ncnn-cuda)
+[![通过 ncnn-cuda 接入 CUDA](https://img.shields.io/badge/CUDA-via_ncnn--cuda-76B900.svg?style=for-the-badge&logo=nvidia&logoColor=white)](https://github.com/GIBEREZ/ncnn-cuda)
 
 uncnn 是一个面向 Windows x64 的 Unreal Engine 5 插件，让你在 UE5 项目中用 [ncnn](https://github.com/Tencent/ncnn) 做本地推理。
 
+uncnn 目前支持 CPU 和 Vulkan、CUDA（需在自定义模块中接入 [ncnn-cuda](https://github.com/GIBEREZ/ncnn-cuda)）。
+
 用 **Piper VITS** 把中文台词合成为语音，再用 **NVIDIA Audio2Face-3D** 从语音生成面部动画。两个模型各自提供 C++ 接口、构建规则和模型资源，可以单独启用，也可以配合使用。你还可以在自己的模块中直接调用 ncnn。
 
-**相关项目** · [ncnn-cuda](https://github.com/GIBEREZ/ncnn-cuda) 为 NVIDIA GPU 提供 CUDA 推理后端，沿用 ncnn 的 C++ 接口和 `.param`、`.bin` 模型格式。uncnn 目前使用 CPU 和 Vulkan。在 UE5 中接入 CUDA 还需配置相应的构建依赖，并在模型代码中启用 CUDA。
+使用 CUDA 时，需在 UE 模块中链接 CUDA 依赖，并在加载模型前设置 `net.opt.use_cuda = true`。内置的 Piper VITS 和 Audio2Face-3D 模块目前未启用 CUDA。
 
 ---
 
