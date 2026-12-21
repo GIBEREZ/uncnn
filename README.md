@@ -7,6 +7,7 @@
 ![Unreal Engine 5.7](https://img.shields.io/badge/Unreal_Engine-5.7-313131.svg?style=for-the-badge&logo=unrealengine)
 ![Win64](https://img.shields.io/badge/platform-Win64-0078D4.svg?style=for-the-badge)
 [![ncnn](https://img.shields.io/badge/ncnn-CPU_%2B_Vulkan-4078C0.svg?style=for-the-badge)](https://github.com/Tencent/ncnn/releases)
+[![Related project – ncnn-cuda](https://img.shields.io/badge/related-ncnn--cuda-76B900.svg?style=for-the-badge&logo=nvidia&logoColor=white)](https://github.com/GIBEREZ/ncnn-cuda)
 
 uncnn brings [ncnn](https://github.com/Tencent/ncnn) inference to Unreal Engine 5 on Windows x64.
 Use **Piper VITS** to turn Chinese dialogue into speech and **NVIDIA Audio2Face-3D** to generate facial animation from audio. Both run locally.
