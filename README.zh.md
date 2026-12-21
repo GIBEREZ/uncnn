@@ -12,6 +12,8 @@ uncnn 是一个面向 Windows x64 的 Unreal Engine 5 插件，让你在 UE5 项
 
 用 **Piper VITS** 把中文台词合成为语音，再用 **NVIDIA Audio2Face-3D** 从语音生成面部动画。两个模型各自提供 C++ 接口、构建规则和模型资源，可以单独启用，也可以配合使用。你还可以在自己的模块中直接调用 ncnn。
 
+**相关项目** · [ncnn-cuda](https://github.com/GIBEREZ/ncnn-cuda) 为 NVIDIA GPU 提供 CUDA 推理后端，沿用 ncnn 的 C++ 接口和 `.param`、`.bin` 模型格式。uncnn 目前使用 CPU 和 Vulkan。在 UE5 中接入 CUDA 还需配置相应的构建依赖，并在模型代码中启用 CUDA。
+
 ---
 
 ## 快速上手

@@ -13,6 +13,8 @@ Use **Piper VITS** to turn Chinese dialogue into speech and **NVIDIA Audio2Face-
 
 Each model has its own C++ API, build rules and assets. Enable either model, use both together, or call ncnn directly from your own module.
 
+**Related project** · [ncnn-cuda](https://github.com/GIBEREZ/ncnn-cuda) runs ncnn models on NVIDIA GPUs using CUDA. It uses the ncnn C++ API and the same `.param` and `.bin` files. uncnn currently supports CPU and Vulkan. Integrating CUDA into uncnn requires linking the CUDA dependencies and enabling the backend in the model code.
+
 ---
 
 ## Quick Start
