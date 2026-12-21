@@ -15,7 +15,7 @@
 #ifndef PIPER_H
 #define PIPER_H
 
-#include <net.h>
+#include <ncnn/net.h>
 
 #include "simpleg2p.h"
 

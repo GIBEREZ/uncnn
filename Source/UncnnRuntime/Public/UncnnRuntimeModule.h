@@ -3,20 +3,16 @@
 #include "Delegates/Delegate.h"
 #include "Modules/ModuleManager.h"
 
-/** 管理插件内 ncnn 动态库的加载与卸载。 */
+/** 管理 ncnn 的运行时依赖和引擎退出时的资源释放。 */
 class FUncnnRuntimeModule : public IModuleInterface
 {
 public:
-
-	/** IModuleInterface 实现 */
-	virtual void StartupModule() override;
-	virtual void ShutdownModule() override;
+    virtual void StartupModule() override;
+    virtual void ShutdownModule() override;
 
 private:
-    void ReleaseNcnnVulkan();
-
     FDelegateHandle EnginePreExitHandle;
-
-	/** 保存加载的第三方 DLL 句柄 */
-	void* ncnnLibraryHandle = nullptr;
+#if defined(UNCNN_NCNN_DLL_PATH)
+    void* NcnnLibraryHandle = nullptr;
+#endif
 };

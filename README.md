@@ -1,22 +1,118 @@
+![ncnn](images/128-ncnn.png)
+
 # uncnn
 
-面向 Unreal Engine 5 的 Windows x64 ncnn 推理插件。各业务模块提供自己的推理接口，并可通过宿主项目的插件设置独立选择是否参与构建。
+**English** | [简体中文](README.zh.md)
 
-## 获取与构建
+![Unreal Engine 5.7](https://img.shields.io/badge/Unreal_Engine-5.7-313131.svg?style=for-the-badge&logo=unrealengine)
+![Win64](https://img.shields.io/badge/platform-Win64-0078D4.svg?style=for-the-badge)
+[![ncnn](https://img.shields.io/badge/ncnn-CPU_%2B_Vulkan-4078C0.svg?style=for-the-badge)](https://github.com/Tencent/ncnn/releases)
 
-将仓库克隆到 UE5 C++ 项目的 `Plugins/uncnn` 目录，再使用项目对应的 UE5 版本重新构建。
+uncnn brings [ncnn](https://github.com/Tencent/ncnn) inference to Unreal Engine 5 on Windows x64.
+Use **Piper VITS** to turn Chinese dialogue into speech and **NVIDIA Audio2Face-3D** to generate facial animation from audio. Both run locally.
 
-```sh
-git submodule update --init --recursive
+Each model has its own C++ API, build rules and assets. Enable either model, use both together, or call ncnn directly from your own module.
+
+---
+
+## Quick Start
+
+From the directory containing your `.uproject`, clone the plugin into your UE5 C++ project.
+
+```shell
+git clone https://github.com/GIBEREZ/uncnn.git Plugins/uncnn
 ```
 
-`ncnn/` 通过 Git 子模块引用腾讯 ncnn 源码，供查看或重新编译。插件的 Windows 构建使用仓库随附的 ncnn 头文件、导入库和运行时 DLL。ncnn 许可见 `Source/ThirdParty/ncnnLibrary/LICENSE.txt`。
+Download a [prebuilt ncnn package for Windows](https://github.com/Tencent/ncnn/releases) or use your own MSVC x64 Release build (`/MD`). Copy **one extracted folder** into `Plugins/uncnn/Source/ThirdParty/`, alongside `ncnnLibrary/`. The repository includes the model weights. You supply the ncnn package.
 
-## 模型业务
+```text
+Plugins/uncnn/Source/ThirdParty/
+├── ncnnLibrary/
+│   └── ncnnLibrary.Build.cs
+└── ncnn_vulkan_20261219/
+    ├── include/ncnn/
+    │   ├── net.h
+    │   ├── platform.h
+    │   └── ...
+    └── lib/
+        ├── ncnn.lib
+        ├── glslang.lib
+        └── SPIRV.lib
+```
 
-Piper VITS 和 Audio2Face-3D 的模型资源随仓库提供，两个业务模块默认不参与构建。在 UE5 的项目设置中勾选所需模型，保存配置并重新构建，即可将对应的业务模块和模型资源纳入项目。
+The example uses a static Vulkan build. Keep the complete folder, including its headers and libraries. The plugin recognizes `ncnn_vulkan_*` and `ncnn-*-windows-*` and automatically selects `x64/` when present.
 
-| 业务 | 本地资源目录 | 所需文件 |
-|---|---|---|
-| Piper VITS | `Source/Business/UncnnPiperVits/Models/` | `zh_enc_p`、`zh_dp`、`zh_flow`、`zh_dec` 对应的 `.ncnn.param` 和 `.ncnn.bin`，以及 `en-word_id.bin` 和 `zh-word_id.bin` |
-| Audio2Face-3D | `Source/Business/UncnnAudio2Face3D/Models/` | `audio2face3d.ncnn.param`、`audio2face3d.ncnn.bin` 和 `Audio2Face3DPostProcess.bin` |
+Both models are off by default. To try the example below, enable both before the first build in your project's `Config/DefaultGame.ini`.
+
+```ini
+[/Script/UncnnRuntime.UncnnSettings]
+bEnablePiperVits=True
+bEnableAudio2Face3D=True
+```
+
+Close the editor, regenerate project files from the `.uproject` and build the **Development Editor** target for **Win64**. Repeat these steps when switching ncnn packages.
+
+In the editor, check that **uncnn** is enabled under **Edit → Plugins**. You can change the model settings under **Project Settings → Plugins → uncnn**. Rebuild the project after changing them.
+
+---
+
+## Models
+
+| Model | Input | Output | C++ API |
+| --- | --- | --- | --- |
+| [Piper VITS](Source/Business/UncnnPiperVits/Models/) | Chinese text | 22,050 Hz mono PCM, 16-bit | [FUncnnSpeech](Source/Business/UncnnPiperVits/Public/UncnnSpeech.h) |
+| [Audio2Face-3D v2.3.1 Claire](Source/Business/UncnnAudio2Face3D/Models/) | Mono PCM | 52 ARKit blend shape weights at 30 fps | [FUncnnAudio2Face3D](Source/Business/UncnnAudio2Face3D/Public/UncnnAudio2Face3D.h) |
+
+Audio2Face-3D uses Vulkan FP32 when available and falls back to the CPU if the Vulkan model fails to load. For a complete clip, `SynthesizeFromPcm` handles resampling and padding. For a single frame, `EvaluateAudioWindow` takes exactly 8,320 float samples at 16 kHz (0.52 seconds).
+
+---
+
+## C++ Example
+
+Add both model modules in your game module's `.Build.cs` constructor. Direct dependencies are always built. To use only one model, enable it in the settings and keep only its dependency.
+
+```csharp
+PrivateDependencyModuleNames.AddRange(new[] { "UncnnPiperVits", "UncnnAudio2Face3D" });
+```
+
+Pass the PCM from Piper directly to Audio2Face-3D. Both calls are synchronous. For interactive dialogue, run them on a worker thread.
+
+```cpp
+#include "UncnnSpeech.h"
+#include "UncnnAudio2Face3D.h"
+
+bool BuildDialogue(const FString& Text, TArray<int16>& Samples, int32& SampleRate,
+                   TArray<FUncnnAudio2Face3DFrame>& Frames)
+{
+    Frames.Reset();
+    if (!FUncnnSpeech::SynthesizeChinese(Text, Samples, SampleRate))
+        return false;
+
+    const FUncnnAudio2Face3DEmotion Emotion{};
+    return FUncnnAudio2Face3D::SynthesizeFromPcm(Samples, SampleRate, Emotion, Frames);
+}
+```
+
+Play `Samples` at `SampleRate`. Use each frame's `TimeSeconds` to synchronize `ArkitWeights` with playback. Map weights to the character's morph targets in the order returned by `GetArkitBlendShapeNames()`.
+
+---
+
+## Build
+
+[The build rules](Source/ThirdParty/ncnnLibrary/ncnnLibrary.Build.cs) select headers and libraries from the same package. Check the build log for the selected path.
+
+| Package | Required files | Build log |
+| --- | --- | --- |
+| Static | `include/ncnn/`, `lib/ncnn.lib` and the package's dependency libraries | `uncnn: static ncnn` |
+| Shared | `include/ncnn/`, `lib/ncnn.lib` and `bin/ncnn.dll` | `uncnn: shared ncnn` |
+
+Static builds run without `ncnn.dll`. For shared builds, Unreal copies the DLL to `Binaries/Win64/ncnn/` in the plugin and stages it with the game. Builds that use MSVC OpenMP also need its runtime on the target machine.
+
+To use your own model, keep both bundled models disabled, add `ncnnLibrary` to your module's `PrivateDependencyModuleNames` and include `<ncnn/net.h>`. Load your `.param` and `.bin` files through the ncnn C++ API.
+
+---
+
+## Third-Party Licenses
+
+- [ncnn](Source/ThirdParty/ncnnLibrary/LICENSE.txt)
+- [NVIDIA Open Model License for Audio2Face-3D](Source/Business/UncnnAudio2Face3D/Models/NVIDIA-Open-Model-License.pdf)

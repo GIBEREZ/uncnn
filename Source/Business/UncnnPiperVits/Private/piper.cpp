@@ -19,10 +19,10 @@
 #include <algorithm>
 #include <cmath>
 
-#include "mat.h"
-#include "net.h"
-#include "layer.h"
-#include "c_api.h"
+#include <ncnn/mat.h>
+#include <ncnn/net.h>
+#include <ncnn/layer.h>
+#include <ncnn/c_api.h>
 
 // 按指定轴反转张量。音频合成主路径的模型注册见 Piper::load。
 class Flip : public ncnn::Layer

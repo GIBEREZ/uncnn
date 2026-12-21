@@ -11,7 +11,6 @@ public class UncnnPiperVits : ModuleRules
         PrivateDefinitions.Add("NOMINMAX=1");
         PublicDependencyModuleNames.Add("Core");
         PrivateDependencyModuleNames.AddRange(new[] { "Projects", "ncnnLibrary" });
-        PrivateIncludePaths.Add(Path.Combine(PluginDirectory, "Source/ThirdParty/ncnnLibrary/Public/ncnn"));
 
         // 将网络权重和发音字典作为独立文件暂存，供运行时按路径读取。
         foreach (string file in Directory.GetFiles(Path.Combine(ModuleDirectory, "Models")))

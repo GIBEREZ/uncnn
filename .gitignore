@@ -5,7 +5,8 @@
 /Saved/
 /DerivedDataCache/
 
-# 保留插件运行时所需的 ncnn DLL，忽略本机生成的 UE 模块。
-/Binaries/**
-!/Binaries/Win64/
-!/Binaries/Win64/ncnn.dll
+/Binaries/
+
+# 用户自行放入的 Win64 ncnn 预编译包。
+/Source/ThirdParty/ncnn_vulkan_*/
+/Source/ThirdParty/ncnn-*-windows-*/

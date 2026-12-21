@@ -12,7 +12,6 @@ public class UncnnAudio2Face3D : ModuleRules
 
         PublicDependencyModuleNames.AddRange(new[] { "Core", "ncnnLibrary" });
         PrivateDependencyModuleNames.AddRange(new[] { "Projects" });
-        PrivateIncludePaths.Add(Path.Combine(PluginDirectory, "Source/ThirdParty/ncnnLibrary/Public/ncnn"));
 
         // 将网络定义、权重和后处理资源作为独立文件暂存。
         string modelDirectory = Path.Combine(ModuleDirectory, "Models");

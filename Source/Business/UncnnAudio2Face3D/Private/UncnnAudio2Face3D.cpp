@@ -7,10 +7,10 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 
-#include "net.h"
+#include <ncnn/net.h>
 
 #if NCNN_VULKAN
-#include "gpu.h"
+#include <ncnn/gpu.h>
 #endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogUncnnAudio2Face3D, Log, All);
@@ -52,6 +52,9 @@ namespace
     // 加载、推理和释放共享同一把锁，退出时等待正在进行的单帧推理完成。
     FCriticalSection RuntimeMutex;
     TUniquePtr<FRuntimeState> RuntimeState;
+#if NCNN_VULKAN
+    bool bGpuInstanceRequested = false;
+#endif
 
     uint32 ReadUInt32(const uint8*& Cursor)
     {
@@ -400,6 +403,7 @@ namespace
 
         bool bTryVulkan = false;
 #if NCNN_VULKAN
+        bGpuInstanceRequested = true;
         if (ncnn::get_gpu_count() > 0)
         {
             const ncnn::VulkanDevice* Device = ncnn::get_gpu_device();
@@ -667,4 +671,12 @@ void FUncnnAudio2Face3D::Shutdown()
 {
     FScopeLock Lock(&RuntimeMutex);
     RuntimeState.Reset();
+#if NCNN_VULKAN
+    // 静态链接时，各 UE 模块可能各自拥有 ncnn 实例。须在创建它的模块中先释放网络，再关闭 Vulkan。
+    if (bGpuInstanceRequested)
+    {
+        ncnn::destroy_gpu_instance();
+        bGpuInstanceRequested = false;
+    }
+#endif
 }
