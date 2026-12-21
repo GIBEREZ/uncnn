@@ -2,8 +2,6 @@
 
 #include "UncnnRuntimeModule.h"
 
-#include "Misc/CoreDelegates.h"
-
 #if defined(UNCNN_NCNN_DLL_PATH)
 #include "HAL/PlatformProcess.h"
 #include "Interfaces/IPluginManager.h"
@@ -11,6 +9,7 @@
 #endif
 
 #if WITH_UNCNN_AUDIO2FACE3D
+#include "Misc/CoreDelegates.h"
 #include "UncnnAudio2Face3D.h"
 #endif
 

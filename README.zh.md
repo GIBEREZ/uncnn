@@ -19,6 +19,20 @@ uncnn 目前支持 CPU 和 Vulkan、CUDA（需在自定义模块中接入 [ncnn-
 
 ---
 
+## 纯净版下载
+
+[下载 uncnn 纯净版](https://github.com/GIBEREZ/uncnn/releases/latest)。源码包不包含模型业务代码、权重或 ncnn 预编译包。将 `uncnn-core-<版本号>.zip` 解压到项目的 `Plugins/` 目录，按[纯净版安装说明](Tools/Core/README.zh.md)接入自己的 ncnn 包。下文的模型示例使用完整版仓库。
+
+要自行打包，可在 Windows 下双击 `Tools/PackageCore.cmd`，或在完整版仓库根目录使用 Python 3.9 及以上版本执行以下命令。ZIP 和 SHA-256 校验文件会生成在 `dist/` 目录。
+
+```shell
+python Tools/package_core.py
+```
+
+维护者可在干净的工作区追加 `--tag`，根据打包内容创建本地标签 `core-v<VersionName>`，使 GitHub 自动生成的源码压缩包也只含纯净版文件。工具不会自动推送标签或发布版本。
+
+---
+
 ## 快速上手
 
 在 UE5 C++ 项目的 `.uproject` 所在目录执行以下命令。

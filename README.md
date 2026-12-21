@@ -21,6 +21,20 @@ To use CUDA, link the CUDA dependencies in your UE module and set `net.opt.use_c
 
 ---
 
+## Core Release
+
+[Download uncnn Core](https://github.com/GIBEREZ/uncnn/releases/latest) for a source plugin without model modules, weights or prebuilt ncnn binaries. Extract `uncnn-core-<version>.zip` into `Plugins/` and follow the [Core installation guide](Tools/Core/README.md). The model examples below use the full repository.
+
+To build the ZIP and SHA-256 checksum in `dist/`, run the following command from the full checkout with Python 3.9+ or double-click `Tools/PackageCore.cmd` on Windows.
+
+```shell
+python Tools/package_core.py
+```
+
+Maintainers can add `--tag` in a clean checkout to create a local `core-v<VersionName>` tag from the packaged files. This keeps GitHub's source archives model-free. The tool does not push tags or publish releases.
+
+---
+
 ## Quick Start
 
 From the directory containing your `.uproject`, clone the plugin into your UE5 C++ project.

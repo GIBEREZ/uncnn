@@ -10,3 +10,6 @@
 # 用户自行放入的 Win64 ncnn 预编译包。
 /Source/ThirdParty/ncnn_vulkan_*/
 /Source/ThirdParty/ncnn-*-windows-*/
+
+# Local release archives
+/dist/

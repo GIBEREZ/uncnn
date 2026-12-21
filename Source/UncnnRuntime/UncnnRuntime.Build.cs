@@ -1,7 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 using UnrealBuildTool;
-using System.IO;
 
 public class UncnnRuntime : ModuleRules
 {
@@ -10,15 +9,17 @@ public class UncnnRuntime : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
         // Core 提供模块和平台接口，Projects 提供插件路径查询，ncnnLibrary 提供第三方库的链接与打包规则。
-        PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "DeveloperSettings", "ncnnLibrary", "Projects" });
+        PublicDependencyModuleNames.AddRange(new string[] { "Core", "ncnnLibrary", "Projects" });
 
+        #region UncnnModels
+        PublicDependencyModuleNames.AddRange(new[] { "CoreUObject", "DeveloperSettings" });
         // 这些开关同时控制业务模块依赖和模型打包；未启用时不编译对应推理源码。
         var project = Target.ProjectFile?.Directory;
         bool piperVitsEnabled = false;
         bool audio2Face3DEnabled = false;
         if (project != null)
         {
-            ExternalDependencies.Add(Path.Combine(project.FullName, "Config/DefaultGame.ini"));
+            ExternalDependencies.Add(System.IO.Path.Combine(project.FullName, "Config/DefaultGame.ini"));
             var config = ConfigCache.ReadHierarchy(ConfigHierarchyType.Game, project, Target.Platform);
             config.GetBool(
                 "/Script/UncnnRuntime.UncnnSettings",
@@ -43,5 +44,6 @@ public class UncnnRuntime : ModuleRules
             PublicDependencyModuleNames.Add("UncnnPiperVits");
         if (audio2Face3DEnabled)
             PublicDependencyModuleNames.Add("UncnnAudio2Face3D");
+        #endregion
     }
 }
